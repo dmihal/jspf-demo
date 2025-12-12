@@ -5,7 +5,7 @@ import {
   ITradeCaptureReportRequest,
   MsgTag,
   MsgType, SessionRejectReason,
-  SubscriptionRequestType, TradeRequestStatus
+  SubscriptionRequestType, TradeRequestStatus, TradeRequestResult
 } from 'jspurefix/dist/types/FIX4.4/repo'
 import { TradeFactory } from './trade-factory'
 
@@ -14,6 +14,8 @@ export class TradeCaptureServer extends AsciiSession {
   private readonly fixLog: IJsFixLogger
   private readonly tradeFactory: TradeFactory = new TradeFactory()
   private timerHandle: NodeJS.Timeout
+  private readonly sentTradeIds: Set<string> = new Set<string>()
+  private isPolling: boolean = false
 
   constructor (public readonly config: IJsFixConfig) {
     super(config)
@@ -26,7 +28,7 @@ export class TradeCaptureServer extends AsciiSession {
     this.logger.info(`${view.toJson()}`)
     switch (msgType) {
       case MsgType.TradeCaptureReportRequest: {
-        this.tradeCaptureReportRequest(view.toObject() as ITradeCaptureReportRequest)
+        void this.tradeCaptureReportRequest(view.toObject() as ITradeCaptureReportRequest)
         break
       }
 
@@ -68,27 +70,54 @@ export class TradeCaptureServer extends AsciiSession {
     this.fixLog.info(txt)
   }
 
-  private tradeCaptureReportRequest (tcr: ITradeCaptureReportRequest): void {
+  private async tradeCaptureReportRequest (tcr: ITradeCaptureReportRequest): Promise<void> {
     this.logger.info(`received tcr ${tcr.TradeRequestID}`)
-    // send back an ack.
-    this.send(MsgType.TradeCaptureReportRequestAck, TradeFactory.tradeCaptureReportRequestAck(tcr, TradeRequestStatus.Accepted))
-    // send some trades
-    const batch: Array<Partial<ITradeCaptureReport>> = this.tradeFactory.batchOfTradeCaptureReport(5)
-    batch.forEach((tc: ITradeCaptureReport) => {
-      this.send(MsgType.TradeCaptureReport, tc)
-    })
-    this.send(MsgType.TradeCaptureReportRequestAck, TradeFactory.tradeCaptureReportRequestAck(tcr, TradeRequestStatus.Completed))
-    // start sending the odd 'live' trade
-    switch (tcr.SubscriptionRequestType) {
-      case SubscriptionRequestType.SnapshotAndUpdates: {
-        this.timerHandle = setInterval(() => {
-          if (Math.random() < 0.4) {
-            const tc: Partial<ITradeCaptureReport> = this.tradeFactory.singleTradeCaptureReport()
+    const coin = 'ETH'
+    try {
+      this.send(MsgType.TradeCaptureReportRequestAck, TradeFactory.tradeCaptureReportRequestAck(tcr, TradeRequestStatus.Accepted))
+      const batch: Array<Partial<ITradeCaptureReport>> = await this.tradeFactory.fetchRecentTradeCaptureReports(coin, 100)
+      batch.forEach((tc: ITradeCaptureReport) => {
+        const id = tc.TradeReportID as string
+        if (id) {
+          this.sentTradeIds.add(id)
+        }
+        this.send(MsgType.TradeCaptureReport, tc)
+      })
+      this.send(MsgType.TradeCaptureReportRequestAck, TradeFactory.tradeCaptureReportRequestAck(tcr, TradeRequestStatus.Completed))
+      if (tcr.SubscriptionRequestType === SubscriptionRequestType.SnapshotAndUpdates) {
+        this.startPolling(coin)
+      }
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e))
+      this.logger.error(err)
+      this.send(MsgType.TradeCaptureReportRequestAck, TradeFactory.tradeCaptureReportRequestAck(tcr, TradeRequestStatus.Rejected, TradeRequestResult.Other))
+    }
+  }
+
+  private startPolling (coin: string): void {
+    if (this.timerHandle) {
+      clearInterval(this.timerHandle)
+    }
+    this.timerHandle = setInterval(async () => {
+      if (this.isPolling) {
+        return
+      }
+      this.isPolling = true
+      try {
+        const trades = await this.tradeFactory.fetchRecentTradeCaptureReports(coin, 100)
+        trades.forEach((tc: ITradeCaptureReport) => {
+          const id = tc.TradeReportID as string
+          if (id && !this.sentTradeIds.has(id)) {
+            this.sentTradeIds.add(id)
             this.send(MsgType.TradeCaptureReport, tc)
           }
-        }, 5000)
-        break
+        })
+      } catch (e) {
+        const err = e instanceof Error ? e : new Error(String(e))
+        this.logger.error(err)
+      } finally {
+        this.isPolling = false
       }
-    }
+    }, 5000)
   }
 }
